@@ -2,8 +2,8 @@
 //   1) platform 往返保真   2) 未注册渠道拒绝   3) 缺省 platform 归 web
 //   4) summary 全渠道 = 各渠道之和（口径铁律）   5) fbOnly 不进统计、platform 保真
 //   6) 删除平台护栏   7) 渠道 upsert + 停用拒收   8) 测试数据清理
-// 用法：node scripts/smoke-channels.mjs [https://api.moyan06.icu] [adminKey]   （adminKey 也可用环境变量 SKYTI_KEY）
-const BASE = (process.argv[2] || 'https://api.moyan06.icu').replace(/\/+$/, '')
+// 用法：node scripts/smoke-channels.mjs [https://skyapi.moyan06.icu] [adminKey]   （adminKey 也可用环境变量 SKYTI_KEY）
+const BASE = (process.argv[2] || 'https://skyapi.moyan06.icu').replace(/\/+$/, '')
 const KEY = process.argv[3] || process.env.SKYTI_KEY || ''
 if (!KEY) { console.error('缺少 admin key（第 2 个参数或 SKYTI_KEY 环境变量）'); process.exit(2) }
 
@@ -26,8 +26,8 @@ async function main() {
 
   // 1. 渠道注册表（公开列表 + admin 全量都可用）
   const chs = await get('action=channels&key=' + K())
-  ok('channels 返回 web + douyin_mp', chs.ok && Array.isArray(chs.channels) &&
-    chs.channels.some(c => c.key === 'web') && chs.channels.some(c => c.key === 'douyin_mp'))
+  ok('channels 返回 web + douyin_card', chs.ok && Array.isArray(chs.channels) &&
+    chs.channels.some(c => c.key === 'web') && chs.channels.some(c => c.key === 'douyin_card'))
   ok('channels 下发 minSample=300', chs.minSample === 300, 'got ' + chs.minSample)
 
   // 2. 渠道配置下发
@@ -38,11 +38,11 @@ async function main() {
 
   // 3. 注册渠道上报 → platform 往返保真（10-30 事故回归点）
   const tsDy = tsBase + 1
-  const r1 = await post({ action: 'report', platform: 'douyin_mp', code: 'SMOKETEST', cn: '冒烟', levels: 'M', v: 'standard', ts: tsDy, uid, feedback: '无反馈' })
-  ok('report(douyin_mp) 接受', r1.ok === true, JSON.stringify(r1))
-  const dy = await get('action=stats&key=' + K() + '&ch=douyin_mp')
+  const r1 = await post({ action: 'report', platform: 'douyin_card', code: 'SMOKETEST', cn: '冒烟', levels: 'M', v: 'standard', ts: tsDy, uid, feedback: '无反馈' })
+  ok('report(douyin_card) 接受', r1.ok === true, JSON.stringify(r1))
+  const dy = await get('action=stats&key=' + K() + '&ch=douyin_card')
   const hit = (dy.records || []).find(r => Number(r.ts) === tsDy)
-  ok('platform 往返保真（douyin_mp 只落抖音端）', hit && hit.platform === 'douyin_mp', hit ? 'platform=' + hit.platform : '记录未找到')
+  ok('platform 往返保真（douyin_card 只落抖音端）', hit && hit.platform === 'douyin_card', hit ? 'platform=' + hit.platform : '记录未找到')
 
   // 4. 未注册渠道拒绝（防脏数据）
   const before = await get('action=summary')
@@ -59,27 +59,27 @@ async function main() {
   const hitWeb = (web.records || []).find(r => Number(r.ts) === tsWeb)
   ok('缺省 platform 归 web', hitWeb && (hitWeb.platform || 'web') === 'web')
 
-  // 6. 统计口径铁律：summary 全渠道 = 各渠道之和
+  // 6. 统计口径：兴趣卡 ext.inSummary=false → 对外 summary 不含兴趣卡样本，渠道切片单独可见
   const smAll = await get('action=summary')
   const smWeb = await get('action=summary&ch=web')
-  const smDy = await get('action=summary&ch=douyin_mp')
-  ok('summary 全渠道 = web + douyin_mp', smAll.total === smWeb.total + smDy.total,
+  const smDy = await get('action=summary&ch=douyin_card')
+  ok('inSummary=false：对外 summary 只计 web（兴趣卡排除在外）', smAll.total === smWeb.total && smDy.total === 1,
     `all=${smAll.total} web=${smWeb.total} dy=${smDy.total}`)
 
   // 7. fbOnly 独立反馈：不进 summary、platform 保真
   const fbId = 'smoke-fb-' + tsBase
-  const r4 = await post({ action: 'feedback', fbId, feedback: '冒烟反馈', uid, platform: 'douyin_mp' })
+  const r4 = await post({ action: 'feedback', fbId, feedback: '冒烟反馈', uid, platform: 'douyin_card' })
   ok('独立反馈入库', r4.ok === true, JSON.stringify(r4))
   const sm2 = await get('action=summary')
   ok('fbOnly 不进 summary', sm2.total === smAll.total)
-  const dy2 = await get('action=stats&key=' + K() + '&ch=douyin_mp')
+  const dy2 = await get('action=stats&key=' + K() + '&ch=douyin_card')
   const fbHit = (dy2.records || []).find(r => r.fbId === fbId)
-  ok('fbOnly platform 保真', !!(fbHit && fbHit.platform === 'douyin_mp' && fbHit.fbOnly === true))
+  ok('fbOnly platform 保真', !!(fbHit && fbHit.platform === 'douyin_card' && fbHit.fbOnly === true))
 
   // 8. 删除平台护栏：带错渠道删不掉，带对渠道才删得掉
   const wrong = await post({ action: 'delete', key: KEY, platform: 'web', tsList: [tsDy] })
   ok('跨渠道删除被护栏挡住（removed=0）', wrong.ok && wrong.removed === 0, JSON.stringify(wrong))
-  const right = await post({ action: 'delete', key: KEY, platform: 'douyin_mp', tsList: [tsDy] })
+  const right = await post({ action: 'delete', key: KEY, platform: 'douyin_card', tsList: [tsDy] })
   ok('本渠道删除生效（removed=1）', right.ok && right.removed === 1, JSON.stringify(right))
 
   // 9. 渠道 upsert + 停用拒收（smoketest_ch 测完保留停用状态——注册表只增不删）
@@ -94,7 +94,7 @@ async function main() {
 
   // 10. 清理测试数据 → summary 复原
   await post({ action: 'delete', key: KEY, platform: 'web', tsList: [tsWeb] })
-  await post({ action: 'delete', key: KEY, platform: 'douyin_mp', tsList: [Number(fbHit && fbHit.ts)] })
+  await post({ action: 'delete', key: KEY, platform: 'douyin_card', tsList: [Number(fbHit && fbHit.ts)] })
   await post({ action: 'delete', key: KEY, platform: 'smoketest_ch', tsList: [tsCh] })
   const fin = await get('action=summary')
   ok('测试数据清理干净（summary 复原 ' + orig + '）', fin.total === orig, 'now=' + fin.total)

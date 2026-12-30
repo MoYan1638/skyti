@@ -21,8 +21,8 @@ const https = require('https')
 const fs = require('fs')
 const path = require('path')
 
-const PORT = 8788
-const DATA_DIR = '/var/lib/skyti'
+const PORT = Number(process.env.SKYTI_PORT) || 8788
+const DATA_DIR = process.env.SKYTI_DATA_DIR || '/var/lib/skyti'
 const DATA_FILE = path.join(DATA_DIR, 'results.json')
 const MAX_RECORDS = 500000
 // 看板访问密钥（stats/delete/channel 等管理动作需携带）
@@ -63,8 +63,8 @@ const DEFAULT_CHANNELS = {
   schema: 2,
   settings: { minSample: 300 },   // 全渠道样本阈值：真实稀有度切换判定（全渠道汇总口径，不分渠道）
   channels: {
-    web:       { name: '网页端',     enabled: true, reportEnabled: true, order: 1, ext: {} },
-    douyin_mp: { name: '抖音小程序', enabled: true, reportEnabled: true, order: 2, ext: {} }
+    web:         { name: '网页端',     enabled: true, reportEnabled: true, order: 1, ext: {} },
+    douyin_card: { name: '抖音兴趣卡', enabled: true, reportEnabled: true, order: 2, ext: { inSummary: false } }
   }
 }
 
@@ -91,6 +91,47 @@ function resolveChannel(platform, reg) {
   if (!ch) return { error: 'unknown_channel' }
   if (ch.enabled === false || ch.reportEnabled === false) return { error: 'channel_disabled' }
   return { key, ch }
+}
+
+// 记录归属渠道（历史记录无 platform 按 web 处理，兼容旧数据）
+function platformOf(r) { return r.platform ? String(r.platform) : 'web' }
+
+// report 受限 meta 白名单：只保留约定字段，未知字段静默丢弃；非对象或序列化超 1KB 整体丢弃（不影响主报告）
+const META_STRLIMIT = { cardId: 64, entry: 20, aiPromptVersion: 64, aiCopyVersion: 64, shareChannel: 20 }
+const AI_MODES = { off: 1, static: 1, live: 1, fallback: 1 }
+function sanitizeMeta(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null
+  const m = {}
+  for (const k of Object.keys(META_STRLIMIT)) {
+    if (typeof raw[k] === 'string' && raw[k]) m[k] = raw[k].slice(0, META_STRLIMIT[k])
+  }
+  if (typeof raw.completed === 'boolean') m.completed = raw.completed
+  if (typeof raw.durationMs === 'number' && isFinite(raw.durationMs)) {
+    const d = Math.round(raw.durationMs)
+    if (d >= 0 && d <= 86400000) m.durationMs = d
+  }
+  if (typeof raw.similarity === 'number' && isFinite(raw.similarity)) {
+    const s = Math.round(raw.similarity)
+    if (s >= 0 && s <= 100) m.similarity = s
+  }
+  if (Array.isArray(raw.topMatches)) {
+    const tm = []
+    for (const x of raw.topMatches.slice(0, 5)) {
+      if (!x || typeof x !== 'object' || Array.isArray(x)) continue
+      const it = {}
+      if (typeof x.code === 'string' && x.code) it.code = x.code.slice(0, 20)
+      if (typeof x.cn === 'string' && x.cn) it.cn = x.cn.slice(0, 50)
+      if (typeof x.similarity === 'number' && isFinite(x.similarity)) {
+        it.similarity = Math.min(100, Math.max(0, Math.round(x.similarity)))
+      }
+      if (Object.keys(it).length) tm.push(it)
+    }
+    if (tm.length) m.topMatches = tm
+  }
+  if (typeof raw.aiMode === 'string' && AI_MODES[raw.aiMode]) m.aiMode = raw.aiMode
+  if (!Object.keys(m).length) return null
+  if (Buffer.byteLength(JSON.stringify(m), 'utf8') > 1024) return null   // 超 1KB 整体丢弃
+  return m
 }
 
 function loadLogins() {
@@ -162,7 +203,13 @@ const server = http.createServer((req, res) => {
     let records = load().filter(r => !r.fbOnly)   // 独立反馈条目不进稀有度统计
     if (want) {
       if (!reg.channels[want]) return send(res, 400, { ok: false, error: 'unknown_channel' })
-      records = records.filter(r => (r.platform ? String(r.platform) : 'web') === want)
+      records = records.filter(r => platformOf(r) === want)
+    } else {
+      // 无 ch：对外汇总只计入 inSummary !== false 的渠道（灰度渠道可先排除在网站端稀有度之外，改 ext 即可一次切入）
+      records = records.filter(r => {
+        const c = reg.channels[platformOf(r)]
+        return !c || !c.ext || c.ext.inSummary !== false
+      })
     }
     const counts = {}
     for (const r of records) counts[r.code] = (counts[r.code] || 0) + 1
@@ -285,20 +332,24 @@ const server = http.createServer((req, res) => {
         feedback: String(data.feedback || '无反馈').slice(0, 200),
         detail
       }
+      const meta = sanitizeMeta(data.meta)
+      if (meta) rec.meta = meta
       if (!rec.code || !rec.levels) return send(res, 400, { ok: false, error: 'missing fields' })
       const records = load()
       // 反馈合并去重：报告前已到的独立反馈（fbOnly/refTs）+ 旧记录已有反馈 + 报告体里捎带的反馈文本，全量并入不丢不重
       const acc = []
       const pushFb = (f) => { if (f && f.text && !acc.some(x => x.text === f.text)) acc.push(f) }
-      const early = records.filter(r => r.fbOnly && r.refTs === rec.ts)
+      const early = records.filter(r => r.fbOnly && r.refTs === rec.ts && platformOf(r) === rec.platform)
       early.forEach(r => pushFb({ fbId: r.fbId, text: r.feedback, at: r.ts, uid: r.uid }))
-      const i = records.findIndex(r => r.ts === rec.ts && r.v === rec.v && !r.fbOnly)
+      // 幂等键 platform + v + ts：跨渠道同 ts 互不覆盖
+      const i = records.findIndex(r => r.ts === rec.ts && r.v === rec.v && !r.fbOnly && platformOf(r) === rec.platform)
       if (i >= 0) {
         const prev = records[i]
         if (Array.isArray(prev.feedbacks) && prev.feedbacks.length) prev.feedbacks.forEach(pushFb)
         else if (prev.feedback && prev.feedback !== '无反馈') {
           pushFb({ fbId: 'legacy-' + prev.ts, text: prev.feedback, at: Number(prev.ts) || 0, uid: prev.uid })
         }
+        if (prev.meta && typeof prev.meta === 'object') rec.meta = Object.assign({}, prev.meta, rec.meta || {})
       }
       if (rec.feedback && rec.feedback !== '无反馈') {
         pushFb({ fbId: 'rep-' + rec.ts, text: rec.feedback, at: Date.now(), uid: rec.uid })
@@ -351,7 +402,7 @@ const server = http.createServer((req, res) => {
         if (dup) return send(res, 200, { ok: true, deduped: true })
       }
       const entry = { fbId, text: fb, at: Date.now(), uid }
-      const i = refTs ? records.findIndex(r => r.ts === refTs && !r.fbOnly) : -1
+      const i = refTs ? records.findIndex(r => r.ts === refTs && !r.fbOnly && platformOf(r) === fcv.key) : -1
       if (i >= 0) {
         const rec = records[i]
         if (!Array.isArray(rec.feedbacks)) {
