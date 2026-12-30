@@ -25,8 +25,32 @@ const PORT = 8788
 const DATA_DIR = '/var/lib/skyti'
 const DATA_FILE = path.join(DATA_DIR, 'results.json')
 const MAX_RECORDS = 500000
-// 看板访问密钥（stats 动作需携带，防止数据被随意拉取）
-const ADMIN_KEY = process.env.SKYTI_KEY || 'skyti-admin-2026'
+// 看板访问密钥（stats/delete/channel 等管理动作需携带）
+// 安全加固：不再提供弱默认值，未设 SKYTI_KEY 环境变量时启动随机密钥并打印到日志
+const crypto = require('crypto')
+const ADMIN_KEY = process.env.SKYTI_KEY || ('skyti-' + crypto.randomBytes(16).toString('hex'))
+if (!process.env.SKYTI_KEY) console.error('[SECURITY] SKYTI_KEY 未设置，本次启动使用随机密钥（重启后失效）：' + ADMIN_KEY)
+// 防暴力破解：连续失败 5 次锁定 10 分钟（内存级，重启清零）
+const authFails = new Map()
+const AUTH_LOCK_MS = 10 * 60 * 1000
+const AUTH_MAX_FAILS = 5
+function authLocked(ip) {
+  const e = authFails.get(ip)
+  return !!(e && e.lockedUntil && Date.now() < e.lockedUntil)
+}
+function authFail(ip) {
+  const e = authFails.get(ip) || { count: 0, lockedUntil: 0 }
+  e.count++
+  if (e.count >= AUTH_MAX_FAILS) { e.lockedUntil = Date.now() + AUTH_LOCK_MS; e.count = 0 }
+  authFails.set(ip, e)
+}
+function authOK(ip) { authFails.delete(ip) }
+// 恒定时间比较，防时序侧信道
+function safeEqual(a, b) {
+  const ba = Buffer.from(String(a || ''), 'utf8'); const bb = Buffer.from(String(b || ''), 'utf8')
+  if (ba.length !== bb.length) { crypto.timingSafeEqual(Buffer.alloc(32), Buffer.alloc(32)); return false }
+  return crypto.timingSafeEqual(ba, bb)
+}
 // 抖音小程序 AppID + 换 openid 用的应用密钥（密钥只放环境变量，不进代码库）
 const DOUYIN_APPID = process.env.DOUYIN_APPID || 'tt84d7f26a1aa9a10401'
 const DOUYIN_SECRET = process.env.DOUYIN_APP_SECRET || ''
@@ -118,6 +142,16 @@ const server = http.createServer((req, res) => {
 
   const qs = Object.fromEntries(new URL(req.url, 'http://x').searchParams)
   const action = qs.action
+  const clientIP = req.headers['x-forwarded-for'] || req.socket.remoteAddress || '?'
+
+  // 密钥验证接口（看板密码门用）：GET ?action=verify&key=xxx → 200/403
+  // 同时承担暴力破解防护：失败计数、超限锁定
+  if (req.method === 'GET' && action === 'verify') {
+    if (authLocked(clientIP)) return send(res, 429, { ok: false, error: 'too_many_attempts' })
+    if (safeEqual(qs.key, ADMIN_KEY)) { authOK(clientIP); return send(res, 200, { ok: true }) }
+    authFail(clientIP)
+    return send(res, 403, { ok: false, error: 'forbidden' })
+  }
 
   // 公开聚合接口：前端判断是否切真实稀有度（只有计数，无个人数据）
   // 统计口径铁律：对外真实数据 = 全渠道汇总（web + 抖音合计，不含 fbOnly）；minSample 是「切换真实稀有度」的
@@ -136,7 +170,9 @@ const server = http.createServer((req, res) => {
   }
 
   if (req.method === 'GET' && action === 'stats') {
-    if (qs.key !== ADMIN_KEY) return send(res, 403, { ok: false, error: 'forbidden' })
+    if (authLocked(clientIP)) return send(res, 429, { ok: false, error: 'too_many_attempts' })
+    if (!safeEqual(qs.key, ADMIN_KEY)) { authFail(clientIP); return send(res, 403, { ok: false, error: 'forbidden' }) }
+    authOK(clientIP)
     // 按渠道过滤（看板分支页依赖，ch 与 platform 同义）：无参数 = 全量（主站汇总用）；白名单读渠道注册表
     const reg = loadChannels()
     const want = String(qs.ch || qs.platform || '').slice(0, 20)
@@ -177,7 +213,7 @@ const server = http.createServer((req, res) => {
   // 渠道注册表列表（公开只回启用渠道；带 admin key 回全部，看板渠道管理面板用）
   if (req.method === 'GET' && action === 'channels') {
     const reg = loadChannels()
-    const isAdmin = qs.key === ADMIN_KEY
+    const isAdmin = safeEqual(qs.key, ADMIN_KEY)
     const channels = Object.keys(reg.channels)
       .filter(k => isAdmin || reg.channels[k].enabled !== false)
       .map(k => {
