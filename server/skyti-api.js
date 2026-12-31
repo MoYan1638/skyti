@@ -67,6 +67,7 @@ const AI_API_KEY = process.env.AI_API_KEY || ''
 const AI_MODEL = process.env.AI_MODEL || 'deepseek-v4.1-flash'
 const AI_TIMEOUT_MS = Math.max(3000, Number(process.env.AI_TIMEOUT_MS) || 25000)
 const AI_PROMPT_VERSION = 'p1'
+const AI_PROMPT_VERSION_ANNUAL = 'annual-p1'
 const AI_CACHE_FILE = path.join(DATA_DIR, 'ai-cache.json')
 const AI_CACHE_MAX = 2000
 // 每 IP 每分钟最多 10 次，防刷量
@@ -97,7 +98,7 @@ function aiSaveCache(c) {
   fs.renameSync(tmp, AI_CACHE_FILE)
 }
 // 从模型输出提取 JSON、校验结构、截断长度、替换商标词、过内容红线
-function aiParseCopy(content) {
+function aiParseCopy(content, keepBrand) {
   let s = String(content || '').trim()
   const fence = s.match(/```(?:json)?\s*([\s\S]*?)```/)
   if (fence) s = fence[1].trim()
@@ -108,7 +109,9 @@ function aiParseCopy(content) {
   if (!j || typeof j !== 'object') return null
   const allText = JSON.stringify(j)
   for (const b of AI_BANNED) if (allText.indexOf(b) >= 0) return null
-  const clean = (x) => String(x == null ? '' : x).replace(/光遇/g, '天空').trim()
+  const clean = keepBrand
+    ? (x) => String(x == null ? '' : x).trim()
+    : (x) => String(x == null ? '' : x).replace(/光遇/g, '天空').trim()
   const arr = (x, maxN, maxLen) => (Array.isArray(x) ? x : []).map(t => clean(t).slice(0, maxLen)).filter(Boolean).slice(0, maxN)
   const copy = {
     summary: clean(j.summary).slice(0, 200),
@@ -123,9 +126,14 @@ function aiParseCopy(content) {
 function aiChat(code, cn, v, levels, cb) {
   const lv = { L: '低', M: '中', H: '高' }
   const dims = AI_DIM_NAMES.map((n, i) => n + '=' + (lv[levels[i]] || '中')).join('，')
-  const sys = '你是「SkyTi 天空人格测试」的解读师。根据用户的人格结果写结构化解读，只输出 JSON，不要输出任何其他文字，不要用代码块包裹。'
-    + 'JSON 字段：summary（60到90字总述）、strengths（2到3条优势，每条20字内）、blindspots（2条盲区，每条20字内）、advice（2到3条建议，每条25字内）、dimensions（80字内的五维倾向解读）。'
-    + '要求：语气温暖，像朋友聊天；不做心理诊断，不预测命运，不做恋爱承诺；不出现任何游戏名称或商标词。'
+  const isAnnual = v === 'annual'
+  const sys = isAnnual
+    ? '你是「光遇年度总结报告」的撰写助手。根据用户 15 个维度的年度等级，写一份温暖具体的年度总结，只输出 JSON，不要输出任何其他文字，不要用代码块包裹。'
+      + 'JSON 字段：summary（80到120字年度总述）、strengths（2到3条「这一年的高光」，每条24字内）、blindspots（2条「可以心疼自己的地方」，每条24字内）、advice（2到3条「给明年的小建议」，每条30字内）、dimensions（80字内的五维年度解读）。'
+      + '要求：语气温暖，像朋友聊天；可以用「光遇」「光之子」「旅人」「天空王国」这些说法；不做心理诊断，不预测命运，不做恋爱承诺；不要编造用户没有提到的具体数字。'
+    : '你是「SkyTi 天空人格测试」的解读师。根据用户的人格结果写结构化解读，只输出 JSON，不要输出任何其他文字，不要用代码块包裹。'
+      + 'JSON 字段：summary（60到90字总述）、strengths（2到3条优势，每条20字内）、blindspots（2条盲区，每条20字内）、advice（2到3条建议，每条25字内）、dimensions（80字内的五维倾向解读）。'
+      + '要求：语气温暖，像朋友聊天；不做心理诊断，不预测命运，不做恋爱承诺；不出现任何游戏名称或商标词。'
   const user = '测试版本：' + v + '\n人格码：' + code + '\n人格名：' + (cn || code) + '\n维度等级：' + dims + '\n请输出 JSON。'
   const payload = JSON.stringify({
     model: AI_MODEL,
@@ -155,7 +163,7 @@ function aiChat(code, cn, v, levels, cb) {
         const j = JSON.parse(body)
         content = ((((j.choices || [])[0] || {}).message) || {}).content || ''
       } catch (e) { return finish('ai_bad_response') }
-      const copy = aiParseCopy(content)
+      const copy = aiParseCopy(content, isAnnual)
       if (!copy) return finish('ai_bad_content')
       finish(null, copy)
     })
@@ -172,7 +180,8 @@ const DEFAULT_CHANNELS = {
   settings: { minSample: 300 },   // 全渠道样本阈值：真实稀有度切换判定（全渠道汇总口径，不分渠道）
   channels: {
     web:         { name: '网页端',     enabled: true, reportEnabled: true, order: 1, ext: {} },
-    douyin_card: { name: '抖音兴趣卡', enabled: true, reportEnabled: true, order: 2, ext: { inSummary: false, versionEnabled: { demo: true, standard: true, pro: true }, ai: { enabled: true, mode: 'live' } } }
+    douyin_card: { name: '抖音兴趣卡', enabled: true, reportEnabled: true, order: 2, ext: { inSummary: false, versionEnabled: { demo: true, standard: true, pro: true }, ai: { enabled: true, mode: 'live' } } },
+    douyin_suiguang: { name: '光遇年度总结报告', enabled: true, reportEnabled: true, order: 3, ext: { inSummary: false, ai: { enabled: true, mode: 'live' } } }
   }
 }
 
@@ -643,14 +652,15 @@ const server = http.createServer((req, res) => {
       const cn = String(data.cn || '').slice(0, 50)
       const v = String(data.v || '').slice(0, 20)
       const levels = String(data.levels || '').toUpperCase().slice(0, 15)
-      if (!/^[A-Z]{2,6}$/.test(code) || !/^[LMH]{15}$/.test(levels) || ['demo', 'standard', 'pro'].indexOf(v) < 0) {
+      if (!/^[A-Z]{2,6}$/.test(code) || !/^[LMH]{15}$/.test(levels) || ['demo', 'standard', 'pro', 'annual'].indexOf(v) < 0) {
         return send(res, 400, { ok: false, error: 'bad_params' })
       }
       if (!aiRateOk(clientIP)) return send(res, 429, { ok: false, error: 'rate_limited' })
-      const cacheKey = [v, code, levels, AI_PROMPT_VERSION].join('|')
+      const pv = v === 'annual' ? AI_PROMPT_VERSION_ANNUAL : AI_PROMPT_VERSION
+      const cacheKey = [v, code, levels, pv].join('|')
       const cache = aiLoadCache()
       if (cache[cacheKey] && cache[cacheKey].copy) {
-        return send(res, 200, { ok: true, mode: 'live', cached: true, promptVersion: AI_PROMPT_VERSION, copy: cache[cacheKey].copy })
+        return send(res, 200, { ok: true, mode: 'live', cached: true, promptVersion: pv, copy: cache[cacheKey].copy })
       }
       aiChat(code, cn, v, levels, (err, copy) => {
         if (err) return send(res, 502, { ok: false, error: err })
@@ -663,7 +673,7 @@ const server = http.createServer((req, res) => {
           keys.slice(0, keys.length - AI_CACHE_MAX).forEach(k => delete c2[k])
         }
         try { aiSaveCache(c2) } catch (e) {}
-        send(res, 200, { ok: true, mode: 'live', cached: false, promptVersion: AI_PROMPT_VERSION, copy })
+        send(res, 200, { ok: true, mode: 'live', cached: false, promptVersion: pv, copy })
       })
       return
     }
