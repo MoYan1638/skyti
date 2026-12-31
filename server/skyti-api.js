@@ -13,6 +13,7 @@
  *   GET  ?action=channels[&key]                       // 渠道注册表列表（公开只回启用渠道；带 admin key 回全部）
  *   GET  ?action=channel_config&ch=xxx                // 渠道生效配置（全局+渠道合并，客户端本地兜底）
  *   POST { action: "channel", key, channelKey, ... }  // 渠道注册/配置 upsert（需 admin key）
+ *   POST { action: "analysis", platform, code, cn, v, levels }  // AI 实时解读（开关在渠道 ext.ai，结果按 key 缓存）
  * 渠道（=记录上的 platform 字段）注册表：/var/lib/skyti/channels.json —— 渠道白名单与渠道配置的唯一事实源。
  * 统计口径铁律：对外真实数据 = 全渠道汇总（web+抖音合计，不含 fbOnly）；对内查询/删除/配置按渠道切片。
  */
@@ -57,6 +58,113 @@ const DOUYIN_SECRET = process.env.DOUYIN_APP_SECRET || ''
 // 账号绑定存储：{uid, openid, code, at} 列表（独立于 results.json，不进任何统计）
 const LOGINS_FILE = path.join(DATA_DIR, 'logins.json')
 const MAX_LOGINS = 50000
+
+// ===== AI 实时解读（action=analysis）=====
+// 模型密钥只放环境变量（systemd override），不进代码库；端内永远拿不到 key。
+// 请求只带人格码/名称/版本/等级串，不带 uid、不带答题明细；结果按 key 缓存，同结果不重复花钱。
+const AI_BASE_URL = process.env.AI_BASE_URL || 'https://d.aiomg.cc/v1'
+const AI_API_KEY = process.env.AI_API_KEY || ''
+const AI_MODEL = process.env.AI_MODEL || 'deepseek-v4.1-flash'
+const AI_TIMEOUT_MS = Math.max(3000, Number(process.env.AI_TIMEOUT_MS) || 25000)
+const AI_PROMPT_VERSION = 'p1'
+const AI_CACHE_FILE = path.join(DATA_DIR, 'ai-cache.json')
+const AI_CACHE_MAX = 2000
+// 每 IP 每分钟最多 10 次，防刷量
+const AI_RATE_WINDOW_MS = 60 * 1000
+const AI_RATE_MAX = 10
+const aiRate = new Map()
+function aiRateOk(ip) {
+  const now = Date.now()
+  const e = aiRate.get(ip) || { at: now, n: 0 }
+  if (now - e.at > AI_RATE_WINDOW_MS) { e.at = now; e.n = 0 }
+  e.n++
+  aiRate.set(ip, e)
+  return e.n <= AI_RATE_MAX
+}
+// 15 维展示名（与客户端 DIM_ORDER 顺序一致，供模型理解等级串）
+const AI_DIM_NAMES = ['光之自信', '内心清晰', '光之追求', '羁绊安全', '情感投入', '边界独处', '社交主动', '包容耐心', '攀比竞争', '探索冒险', '目标规划', '效率过程', '主动社交', '社交广度', '给予分享']
+// 内容红线：命中任一词直接判不合格，客户端走离线兜底（不做诊断、不预测命运）
+const AI_BANNED = ['诊断', '治疗', '抑郁', '自杀', '命中注定', '注定会', '保证你']
+function aiLoadCache() {
+  try {
+    const j = JSON.parse(fs.readFileSync(AI_CACHE_FILE, 'utf8'))
+    return (j && typeof j === 'object' && !Array.isArray(j)) ? j : {}
+  } catch (e) { return {} }
+}
+function aiSaveCache(c) {
+  const tmp = AI_CACHE_FILE + '.tmp'
+  fs.writeFileSync(tmp, JSON.stringify(c), 'utf8')
+  fs.renameSync(tmp, AI_CACHE_FILE)
+}
+// 从模型输出提取 JSON、校验结构、截断长度、替换商标词、过内容红线
+function aiParseCopy(content) {
+  let s = String(content || '').trim()
+  const fence = s.match(/```(?:json)?\s*([\s\S]*?)```/)
+  if (fence) s = fence[1].trim()
+  const m = s.match(/\{[\s\S]*\}/)
+  if (!m) return null
+  let j
+  try { j = JSON.parse(m[0]) } catch (e) { return null }
+  if (!j || typeof j !== 'object') return null
+  const allText = JSON.stringify(j)
+  for (const b of AI_BANNED) if (allText.indexOf(b) >= 0) return null
+  const clean = (x) => String(x == null ? '' : x).replace(/光遇/g, '天空').trim()
+  const arr = (x, maxN, maxLen) => (Array.isArray(x) ? x : []).map(t => clean(t).slice(0, maxLen)).filter(Boolean).slice(0, maxN)
+  const copy = {
+    summary: clean(j.summary).slice(0, 200),
+    strengths: arr(j.strengths, 3, 60),
+    blindspots: arr(j.blindspots, 2, 60),
+    advice: arr(j.advice, 3, 80),
+    dimensions: clean(j.dimensions).slice(0, 200)
+  }
+  if (!copy.summary) return null
+  return copy
+}
+function aiChat(code, cn, v, levels, cb) {
+  const lv = { L: '低', M: '中', H: '高' }
+  const dims = AI_DIM_NAMES.map((n, i) => n + '=' + (lv[levels[i]] || '中')).join('，')
+  const sys = '你是「SkyTi 天空人格测试」的解读师。根据用户的人格结果写结构化解读，只输出 JSON，不要输出任何其他文字，不要用代码块包裹。'
+    + 'JSON 字段：summary（60到90字总述）、strengths（2到3条优势，每条20字内）、blindspots（2条盲区，每条20字内）、advice（2到3条建议，每条25字内）、dimensions（80字内的五维倾向解读）。'
+    + '要求：语气温暖，像朋友聊天；不做心理诊断，不预测命运，不做恋爱承诺；不出现任何游戏名称或商标词。'
+  const user = '测试版本：' + v + '\n人格码：' + code + '\n人格名：' + (cn || code) + '\n维度等级：' + dims + '\n请输出 JSON。'
+  const payload = JSON.stringify({
+    model: AI_MODEL,
+    messages: [{ role: 'system', content: sys }, { role: 'user', content: user }],
+    max_tokens: 1200,
+    temperature: 0.7
+  })
+  const u = new URL(AI_BASE_URL + '/chat/completions')
+  let done = false
+  const finish = (err, copy) => { if (!done) { done = true; cb(err, copy) } }
+  const req = https.request({
+    hostname: u.hostname, port: u.port || 443, path: u.pathname,
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'Authorization': 'Bearer ' + AI_API_KEY,
+      'Content-Length': Buffer.byteLength(payload)
+    },
+    timeout: AI_TIMEOUT_MS
+  }, (r) => {
+    let body = ''
+    r.on('data', c => { body += c; if (body.length > 65536) req.destroy() })
+    r.on('end', () => {
+      if (r.statusCode !== 200) return finish('ai_upstream_' + (r.statusCode || 0))
+      let content = ''
+      try {
+        const j = JSON.parse(body)
+        content = ((((j.choices || [])[0] || {}).message) || {}).content || ''
+      } catch (e) { return finish('ai_bad_response') }
+      const copy = aiParseCopy(content)
+      if (!copy) return finish('ai_bad_content')
+      finish(null, copy)
+    })
+  })
+  req.on('timeout', () => { req.destroy(); finish('ai_timeout') })
+  req.on('error', () => finish('ai_network'))
+  req.write(payload)
+  req.end()
+}
 // 渠道注册表：渠道 key 白名单 + 全局/渠道配置的唯一事实源（记录上的 platform 字段即渠道 key）
 const CHANNELS_FILE = path.join(DATA_DIR, 'channels.json')
 const DEFAULT_CHANNELS = {
@@ -64,7 +172,7 @@ const DEFAULT_CHANNELS = {
   settings: { minSample: 300 },   // 全渠道样本阈值：真实稀有度切换判定（全渠道汇总口径，不分渠道）
   channels: {
     web:         { name: '网页端',     enabled: true, reportEnabled: true, order: 1, ext: {} },
-    douyin_card: { name: '抖音兴趣卡', enabled: true, reportEnabled: true, order: 2, ext: { inSummary: false, versionEnabled: { demo: true, standard: true, pro: true } } }
+    douyin_card: { name: '抖音兴趣卡', enabled: true, reportEnabled: true, order: 2, ext: { inSummary: false, versionEnabled: { demo: true, standard: true, pro: true }, ai: { enabled: true, mode: 'live' } } }
   }
 }
 
@@ -521,6 +629,43 @@ const server = http.createServer((req, res) => {
         save(records.filter(r => !removedSet.has(r)))
       }
       return send(res, 200, { ok: true, removed: removedRecs.length })
+    }
+
+    // AI 实时解读：只收人格结果四要素（code/cn/v/levels），不收 uid 与答题明细。
+    // 开关在渠道 ext.ai（enabled + mode=live），关开关即整段 403，客户端自动走离线兜底。
+    if (data.action === 'analysis') {
+      const areg = loadChannels()
+      const ach = areg.channels[String(data.platform || '').slice(0, 20) || 'douyin_card']
+      const aiCfg = ach && ach.ext && ach.ext.ai
+      if (!ach || !aiCfg || aiCfg.enabled !== true || aiCfg.mode !== 'live') return send(res, 403, { ok: false, error: 'ai_disabled' })
+      if (!AI_API_KEY) return send(res, 503, { ok: false, error: 'ai_not_configured' })
+      const code = String(data.code || '').toUpperCase().slice(0, 6)
+      const cn = String(data.cn || '').slice(0, 50)
+      const v = String(data.v || '').slice(0, 20)
+      const levels = String(data.levels || '').toUpperCase().slice(0, 15)
+      if (!/^[A-Z]{2,6}$/.test(code) || !/^[LMH]{15}$/.test(levels) || ['demo', 'standard', 'pro'].indexOf(v) < 0) {
+        return send(res, 400, { ok: false, error: 'bad_params' })
+      }
+      if (!aiRateOk(clientIP)) return send(res, 429, { ok: false, error: 'rate_limited' })
+      const cacheKey = [v, code, levels, AI_PROMPT_VERSION].join('|')
+      const cache = aiLoadCache()
+      if (cache[cacheKey] && cache[cacheKey].copy) {
+        return send(res, 200, { ok: true, mode: 'live', cached: true, promptVersion: AI_PROMPT_VERSION, copy: cache[cacheKey].copy })
+      }
+      aiChat(code, cn, v, levels, (err, copy) => {
+        if (err) return send(res, 502, { ok: false, error: err })
+        // 重读再写，防并发请求互相覆盖；超上限按最老的淘汰
+        const c2 = aiLoadCache()
+        c2[cacheKey] = { copy, at: Date.now() }
+        const keys = Object.keys(c2)
+        if (keys.length > AI_CACHE_MAX) {
+          keys.sort((a, b) => (c2[a].at || 0) - (c2[b].at || 0))
+          keys.slice(0, keys.length - AI_CACHE_MAX).forEach(k => delete c2[k])
+        }
+        try { aiSaveCache(c2) } catch (e) {}
+        send(res, 200, { ok: true, mode: 'live', cached: false, promptVersion: AI_PROMPT_VERSION, copy })
+      })
+      return
     }
 
     // 渠道注册/配置 upsert（看板渠道管理面板用）：只增改不删——退役走 enabled:false，历史数据保持可解释
