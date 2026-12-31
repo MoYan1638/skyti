@@ -130,7 +130,7 @@ function aiChat(code, cn, v, levels, cb) {
   const payload = JSON.stringify({
     model: AI_MODEL,
     messages: [{ role: 'system', content: sys }, { role: 'user', content: user }],
-    max_tokens: 1200,
+    max_tokens: 3000,
     temperature: 0.7
   })
   const u = new URL(AI_BASE_URL + '/chat/completions')
