@@ -64,7 +64,7 @@ const DEFAULT_CHANNELS = {
   settings: { minSample: 300 },   // 全渠道样本阈值：真实稀有度切换判定（全渠道汇总口径，不分渠道）
   channels: {
     web:         { name: '网页端',     enabled: true, reportEnabled: true, order: 1, ext: {} },
-    douyin_card: { name: '抖音兴趣卡', enabled: true, reportEnabled: true, order: 2, ext: { inSummary: false } }
+    douyin_card: { name: '抖音兴趣卡', enabled: true, reportEnabled: true, order: 2, ext: { inSummary: false, versionEnabled: { demo: true, standard: true, pro: true } } }
   }
 }
 
