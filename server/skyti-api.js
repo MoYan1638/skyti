@@ -67,7 +67,7 @@ const AI_API_KEY = process.env.AI_API_KEY || ''
 const AI_MODEL = process.env.AI_MODEL || 'deepseek-v4.1-flash'
 const AI_TIMEOUT_MS = Math.max(3000, Number(process.env.AI_TIMEOUT_MS) || 25000)
 const AI_PROMPT_VERSION = 'p1'
-const AI_PROMPT_VERSION_ANNUAL = 'annual-p1'
+const AI_PROMPT_VERSION_ANNUAL = 'annual-p2'
 const AI_CACHE_FILE = path.join(DATA_DIR, 'ai-cache.json')
 const AI_CACHE_MAX = 2000
 // 每 IP 每分钟最多 10 次，防刷量
@@ -128,9 +128,9 @@ function aiChat(code, cn, v, levels, cb) {
   const dims = AI_DIM_NAMES.map((n, i) => n + '=' + (lv[levels[i]] || '中')).join('，')
   const isAnnual = v === 'annual'
   const sys = isAnnual
-    ? '你是「光遇年度总结报告」的撰写助手。根据用户 15 个维度的年度等级，写一份温暖具体的年度总结，只输出 JSON，不要输出任何其他文字，不要用代码块包裹。'
+    ? '你是「光遇年度总结报告」的撰写助手。用户拿到的是一个「年度称号」（这一年状态的年度化称呼，不是固定人格），以及 15 个维度的年度等级；请据此写一份温暖具体的年度总结，只输出 JSON，不要输出任何其他文字，不要用代码块包裹。'
       + 'JSON 字段：summary（80到120字年度总述）、strengths（2到3条「这一年的高光」，每条24字内）、blindspots（2条「可以心疼自己的地方」，每条24字内）、advice（2到3条「给明年的小建议」，每条30字内）、dimensions（80字内的五维年度解读）。'
-      + '要求：语气温暖，像朋友聊天；可以用「光遇」「光之子」「旅人」「天空王国」这些说法；不做心理诊断，不预测命运，不做恋爱承诺；不要编造用户没有提到的具体数字。'
+      + '要求：语气温暖，像朋友聊天；通篇讲「这一年」，是在回看过去一年，不要把称号写成人一辈子不变的性格标签或命定的类型；可以用「光遇」「光之子」「旅人」「天空王国」这些说法；不做心理诊断，不预测命运，不做恋爱承诺；不要编造用户没有提到的具体数字。'
     : '你是「SkyTi 天空人格测试」的解读师。根据用户的人格结果写结构化解读，只输出 JSON，不要输出任何其他文字，不要用代码块包裹。'
       + 'JSON 字段：summary（60到90字总述）、strengths（2到3条优势，每条20字内）、blindspots（2条盲区，每条20字内）、advice（2到3条建议，每条25字内）、dimensions（80字内的五维倾向解读）。'
       + '要求：语气温暖，像朋友聊天；不做心理诊断，不预测命运，不做恋爱承诺；不出现任何游戏名称或商标词。'
